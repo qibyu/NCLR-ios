@@ -135,12 +135,34 @@ pub extern "C" fn horizon_ios_gamepad_attached(attached: i32, dualsense: i32) {
 pub type IosHapticHook =
     unsafe extern "C" fn(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32);
 
+static HAPTIC_HOOK: std::sync::Mutex<Option<IosHapticHook>> = std::sync::Mutex::new(None);
+
 #[unsafe(no_mangle)]
 pub extern "C" fn horizon_ios_set_haptic_hook(hook: Option<IosHapticHook>) {
+    if let Ok(mut slot) = HAPTIC_HOOK.lock() {
+        *slot = hook;
+    }
+}
+
+/// Drains the client's shaped vibration queue and plays each step through the
+/// registered hook. The UIKit shell calls this every frame from its gamepad
+/// tick, so the callback always runs on the main thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn horizon_ios_pump_haptics() {
     #[cfg(target_os = "ios")]
-    horizon_client::entry::set_ios_haptic_hook(hook);
-    #[cfg(not(target_os = "ios"))]
-    let _ = hook;
+    {
+        let events = horizon_client::entry::take_ios_haptic();
+        if events.is_empty() {
+            return;
+        }
+        if let Ok(slot) = HAPTIC_HOOK.lock() {
+            if let Some(hook) = *slot {
+                for e in events {
+                    unsafe { hook(e.kind, e.strong, e.weak, e.millis, e.extra) };
+                }
+            }
+        }
+    }
 }
 
 /// Hands the text-input view to the UIKit shell. While these hooks are
