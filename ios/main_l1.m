@@ -2,6 +2,7 @@
 #import "NCLRSidebar.h"
 #import <AVFoundation/AVFoundation.h>
 #import <CoreMotion/CoreMotion.h>
+#import <CoreHaptics/CoreHaptics.h>
 #import <CoreImage/CoreImage.h>
 #import <GameController/GameController.h>
 #import <SceneKit/SceneKit.h>
@@ -40,6 +41,7 @@ extern void horizon_ios_set_text_input_hooks(void (*begin)(void), void (*end)(vo
 extern void horizon_ios_gamepad_feed(uint32_t buttons, float lx, float ly, float rx, float ry, float lt, float rt);
 extern void horizon_ios_gamepad_attached(int attached, int dualsense);
 extern void horizon_ios_set_haptic_hook(void (*hook)(int kind, float strong, float weak, uint32_t millis, float extra));
+extern void horizon_ios_pump_haptics(void);
 
 // The game used to lock the iPadOS pointer while playing so a mouse dragged to
 // the screen edge could not open the dock. The lock also froze the pointer for
@@ -762,7 +764,7 @@ static NSString *NCLRModIdentifier(NSString *path) {
         double alpha = fmin(0.82, 0.18 + speed * 0.22);
         smoothYaw += alpha * (yawRate - smoothYaw);
         smoothPitch += alpha * (pitchRate - smoothPitch);
-        const double deadzone = 0.006;
+        double deadzone = NCLRGyroDeadzone;
         double yaw = fabs(smoothYaw) < deadzone ? 0.0 : smoothYaw;
         double pitch = fabs(smoothPitch) < deadzone ? 0.0 : smoothPitch;
         const double radiansToMouseUnits = 180.0 / (M_PI * 0.15);
@@ -780,7 +782,6 @@ static NSString *NCLRModIdentifier(NSString *path) {
 }
 @end
 
-static void NCLRRunOnMain(dispatch_block_t block) {
     if (NSThread.isMainThread) {
         block();
     } else {
@@ -801,6 +802,13 @@ static BOOL NCLRMouseInvertX = NO;
 static BOOL NCLRMouseInvertY = NO;
 static BOOL NCLRMouseSwapAxes = NO;
 static CGFloat NCLRMouseSensitivity = 1.5;
+static CGFloat NCLRGyroDeadzone = 0.006;
+// The master HUD switch, mirrored here the same way as the mouse settings:
+// NCLRKeymap keeps it in step on load and on change.
+static BOOL NCLRHudHidden = NO;
+// A controller playing hides the on-screen touch controls, like a keyboard
+// and mouse do.
+static BOOL NCLRGamepadAttached(void);
 
 /// A window that resigned key stops the engine's mouse-look events until it
 /// becomes key again. iOS can leave the game window resigned with nothing
@@ -1063,7 +1071,10 @@ static void NCLRNotePointerAtPixel(CGPoint pixel);
     }
     BOOL hasKeyboard = self.keyboard != nil;
     BOOL hasMouse = self.mouse != nil;
-    horizon_ios_set_hardware_input((hasKeyboard || hasMouse) ? 1 : 0, hasMouse ? 1 : 0);
+    BOOL hasGamepad = NCLRGamepadAttached();
+    horizon_ios_set_hardware_input(
+        (hasKeyboard || hasMouse || hasGamepad || NCLRHudHidden) ? 1 : 0,
+        hasMouse ? 1 : 0);
     [self refreshPointerLock];
     [self syncSystemPointerHidden];
     [self reconcileButtons];
@@ -1626,6 +1637,16 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
 @property (nonatomic, assign) CGFloat gyroSensitivity;
 @property (nonatomic, assign) BOOL gyroInvertX;
 @property (nonatomic, assign) BOOL gyroInvertY;
+@property (nonatomic, assign) NSInteger gyroSource;
+@property (nonatomic, assign) CGFloat gyroDeadzone;
+@property (nonatomic, assign) BOOL gamepadEnabled;
+@property (nonatomic, assign) BOOL hapticEnabled;
+@property (nonatomic, assign) CGFloat hapticIntensity;
+@property (nonatomic, assign) CGFloat hapticSharpness;
+@property (nonatomic, assign) CGFloat stickDeadzone;
+@property (nonatomic, assign) CGFloat stickSensitivity;
+@property (nonatomic, assign) CGFloat stickCurve;
+@property (nonatomic, assign) BOOL hudHidden;
 @property (nonatomic, assign) BOOL mouseInvertX;
 @property (nonatomic, assign) BOOL mouseInvertY;
 @property (nonatomic, assign) BOOL mouseSwapAxes;
@@ -1700,6 +1721,16 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     self.joystickSprint = NO;
     self.sensitivity = 1.0;
     self.gyroEnabled = NO;
+    self.gyroSource = 2;
+    self.gyroDeadzone = 0.006;
+    self.gamepadEnabled = YES;
+    self.hapticEnabled = YES;
+    self.hapticIntensity = 0.85;
+    self.hapticSharpness = 0.5;
+    self.stickDeadzone = 0.08;
+    self.stickSensitivity = 1.0;
+    self.stickCurve = 0.25;
+    self.hudHidden = NO;
     self.gyroSensitivity = 1.0;
     self.gyroInvertX = NO;
     self.gyroInvertY = NO;
@@ -1770,6 +1801,45 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     if ([joystickSprint isKindOfClass:[NSNumber class]]) self.joystickSprint = joystickSprint.boolValue;
     NSNumber *gyroEnabled = json[@"gyroEnabled"];
     if ([gyroEnabled isKindOfClass:NSNumber.class]) self.gyroEnabled = gyroEnabled.boolValue;
+    // Migration: an older keymap with the device gyro on keeps that source; a
+    // fresh install defaults to the DualSense's own gyro (gyroSource 2).
+    if (json[@"gyroSource"] == nil && self.gyroEnabled) self.gyroSource = 1;
+    NSNumber *gyroSource = json[@"gyroSource"];
+    if ([gyroSource isKindOfClass:NSNumber.class]) {
+        self.gyroSource = MAX(0, MIN(2, gyroSource.integerValue));
+    }
+    self.gyroEnabled = self.gyroSource != 0;
+    NSNumber *gyroDeadzone = json[@"gyroDeadzone"];
+    if ([gyroDeadzone isKindOfClass:NSNumber.class] && isfinite(gyroDeadzone.doubleValue)) {
+        self.gyroDeadzone = MAX(0.0, MIN(0.05, gyroDeadzone.doubleValue));
+    }
+    NSNumber *gamepadEnabled = json[@"gamepadEnabled"];
+    if ([gamepadEnabled isKindOfClass:NSNumber.class]) self.gamepadEnabled = gamepadEnabled.boolValue;
+    NSNumber *hapticEnabled = json[@"hapticEnabled"];
+    if ([hapticEnabled isKindOfClass:NSNumber.class]) self.hapticEnabled = hapticEnabled.boolValue;
+    NSNumber *hapticIntensity = json[@"hapticIntensity"];
+    if ([hapticIntensity isKindOfClass:NSNumber.class] && isfinite(hapticIntensity.doubleValue)) {
+        self.hapticIntensity = MAX(0.0, MIN(1.5, hapticIntensity.doubleValue));
+    }
+    NSNumber *hapticSharpness = json[@"hapticSharpness"];
+    if ([hapticSharpness isKindOfClass:NSNumber.class] && isfinite(hapticSharpness.doubleValue)) {
+        self.hapticSharpness = MAX(0.0, MIN(1.0, hapticSharpness.doubleValue));
+    }
+    NSNumber *stickDeadzone = json[@"stickDeadzone"];
+    if ([stickDeadzone isKindOfClass:NSNumber.class] && isfinite(stickDeadzone.doubleValue)) {
+        self.stickDeadzone = MAX(0.0, MIN(0.5, stickDeadzone.doubleValue));
+    }
+    NSNumber *stickSensitivity = json[@"stickSensitivity"];
+    if ([stickSensitivity isKindOfClass:NSNumber.class] && isfinite(stickSensitivity.doubleValue)) {
+        self.stickSensitivity = MAX(0.25, MIN(3.0, stickSensitivity.doubleValue));
+    }
+    NSNumber *stickCurve = json[@"stickCurve"];
+    if ([stickCurve isKindOfClass:NSNumber.class] && isfinite(stickCurve.doubleValue)) {
+        self.stickCurve = MAX(0.0, MIN(1.0, stickCurve.doubleValue));
+    }
+    NSNumber *hudHidden = json[@"hudHidden"];
+    if ([hudHidden isKindOfClass:NSNumber.class]) self.hudHidden = hudHidden.boolValue;
+    NCLRHudHidden = self.hudHidden;
     NSNumber *gyroInvertX = json[@"gyroInvertX"];
     NSNumber *gyroInvertY = json[@"gyroInvertY"];
     if ([gyroInvertX isKindOfClass:NSNumber.class]) self.gyroInvertX = gyroInvertX.boolValue;
@@ -1792,6 +1862,7 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     NCLRMouseInvertY = self.mouseInvertY;
     NCLRMouseSwapAxes = self.mouseSwapAxes;
     NCLRMouseSensitivity = self.mouseSensitivity;
+    NCLRGyroDeadzone = self.gyroDeadzone;
     NSNumber *sensitivity = json[@"sensitivity"];
     if ([sensitivity isKindOfClass:[NSNumber class]]) {
         self.sensitivity = MAX(0.3, MIN(2.5, sensitivity.doubleValue));
@@ -2051,9 +2122,19 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
         @"joystickSprint" : @(self.joystickSprint),
         @"sensitivity" : @(self.sensitivity),
         @"gyroEnabled" : @(self.gyroEnabled),
+        @"gyroSource" : @(self.gyroSource),
+        @"gyroDeadzone" : @(self.gyroDeadzone),
         @"gyroSensitivity" : @(self.gyroSensitivity),
         @"gyroInvertX" : @(self.gyroInvertX),
         @"gyroInvertY" : @(self.gyroInvertY),
+        @"gamepadEnabled" : @(self.gamepadEnabled),
+        @"hapticEnabled" : @(self.hapticEnabled),
+        @"hapticIntensity" : @(self.hapticIntensity),
+        @"hapticSharpness" : @(self.hapticSharpness),
+        @"stickDeadzone" : @(self.stickDeadzone),
+        @"stickSensitivity" : @(self.stickSensitivity),
+        @"stickCurve" : @(self.stickCurve),
+        @"hudHidden" : @(self.hudHidden),
         @"mouseInvertX" : @(self.mouseInvertX),
         @"mouseInvertY" : @(self.mouseInvertY),
         @"mouseSwapAxes" : @(self.mouseSwapAxes),
@@ -2077,6 +2158,395 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
 }
 @end
 
+// A DualSense (or any extended pad) through GameController: buttons, sticks
+// and triggers feed the engine's pad reader once per display frame, its own
+// gyroscope turns the camera, and its haptics play the game's vibration
+// steps. GCController has no relative pointer, so the right stick and the
+// gyro both land in the engine's look accumulator (horizon_ios_add_motion),
+// exactly where the device gyro's samples go.
+@interface NCLRGamepad : NSObject
+@property (nonatomic, strong) GCController *controller;
+@property (nonatomic, assign) BOOL dualSense;
+@property (nonatomic, assign) BOOL started;
+@property (nonatomic, strong) dispatch_source_t timer;
+@property (nonatomic, strong) CHHapticEngine *engine;
+@property (nonatomic, assign) double smoothYaw;
+@property (nonatomic, assign) double smoothPitch;
+@property (nonatomic, assign) NSTimeInterval previousSample;
+@property (nonatomic, assign) BOOL motionSeeded;
++ (instancetype)shared;
+- (void)start;
+- (void)stop;
+- (BOOL)attached;
+- (void)refresh;
+- (void)refreshForTest;
+- (void)playHapticKind:(int)kind strong:(float)strong weak:(float)weak
+                millis:(uint32_t)millis extra:(float)extra;
+@end
+
+@implementation NCLRGamepad
++ (instancetype)shared {
+    static NCLRGamepad *gamepad;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gamepad = [[NCLRGamepad alloc] init]; });
+    return gamepad;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        NSNotificationCenter *center = NSNotificationCenter.defaultCenter;
+        [center addObserver:self selector:@selector(devicesChanged)
+                       name:GCControllerDidConnectNotification object:nil];
+        [center addObserver:self selector:@selector(devicesChanged)
+                       name:GCControllerDidDisconnectNotification object:nil];
+        [center addObserver:self selector:@selector(devicesChanged)
+                       name:UIApplicationDidBecomeActiveNotification object:nil];
+        [center addObserver:self selector:@selector(appResignedActive)
+                       name:UIApplicationWillResignActiveNotification object:nil];
+    }
+    return self;
+}
+
+- (void)start {
+    if (self.started) return;
+    self.started = YES;
+    if (!self.timer) {
+        __weak typeof(self) weakSelf = self;
+        self.timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+            dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0));
+        dispatch_source_set_timer(self.timer, DISPATCH_TIME_NOW,
+                                  8.333 * NSEC_PER_MSEC, 2 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(self.timer, ^{
+            NCLRGamepad *strongSelf = weakSelf;
+            if (strongSelf) [strongSelf pollTick];
+        });
+    }
+    dispatch_resume(self.timer);
+    NCLRRunOnMain(^{ [self refresh]; });
+}
+
+- (void)stop {
+    if (!self.started) return;
+    self.started = NO;
+    if (self.timer) {
+        dispatch_source_cancel(self.timer);
+        self.timer = nil;
+    }
+    NCLRRunOnMain(^{
+        if (self.controller) self.controller.motion.sensorsActive = NO;
+        self.controller = nil;
+        self.engine = nil;
+        self.dualSense = NO;
+        self.motionSeeded = NO;
+        horizon_ios_gamepad_attached(0, 0);
+        [NCLRHardwareInput.shared refreshDevices];
+    });
+}
+
+- (BOOL)attached {
+    return self.controller != nil;
+}
+
+- (void)devicesChanged {
+    NCLRRunOnMain(^{ [self refresh]; });
+}
+
+- (void)appResignedActive {
+    NCLRRunOnMain(^{
+        self.engine = nil;
+        if (self.controller) self.controller.motion.sensorsActive = NO;
+    });
+}
+
+- (BOOL)isDualSense:(GCController *)controller {
+    if (!controller.physicalInputProfile) return NO;
+    Class dualSenseClass = NSClassFromString(@"GCDualSenseGamepad");
+    if (dualSenseClass && [controller.physicalInputProfile isKindOfClass:dualSenseClass]) {
+        return YES;
+    }
+    NSString *vendor = controller.vendorName ?: @"";
+    return [vendor localizedCaseInsensitiveContainsString:@"DualSense"];
+}
+
+// Picks the first pad with an extended profile and wires its motion sensors.
+- (void)refresh {
+    if (!self.started) return;
+    GCController *wanted = nil;
+    for (GCController *candidate in GCController.controllers) {
+        if (candidate.extendedGamepad) {
+            wanted = candidate;
+            break;
+        }
+    }
+    if (wanted == self.controller) {
+        if (wanted && self.dualSense) {
+            wanted.motion.sensorsActive = NCLRKeymap.shared.gyroSource == 2;
+        }
+        return;
+    }
+    if (self.controller) self.controller.motion.sensorsActive = NO;
+    self.controller = wanted;
+    self.engine = nil;
+    self.motionSeeded = NO;
+    self.dualSense = wanted ? [self isDualSense:wanted] : NO;
+    if (wanted && self.dualSense) {
+        wanted.motion.sensorsActive = NCLRKeymap.shared.gyroSource == 2;
+    }
+    BOOL attached = wanted != nil;
+    horizon_ios_gamepad_attached(attached ? 1 : 0, (attached && self.dualSense) ? 1 : 0);
+    // The on-screen touch controls hide while a pad plays, as they do for a
+    // keyboard and mouse.
+    [NCLRHardwareInput.shared refreshDevices];
+    NCLRLog(@"gamepad: %@ attached=%d dualsense=%d",
+            attached ? (self.dualSense ? @"DualSense" : @"gamepad") : @"none",
+            attached, self.dualSense);
+}
+
+// Deadzone, response curve and sensitivity the launcher's own sliders set, on
+// top of the game's controller settings.
+- (float)shaped:(float)raw {
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    float deadzone = keymap.stickDeadzone;
+    float magnitude = fabsf(raw);
+    if (magnitude <= deadzone) return 0.0f;
+    float sign = raw < 0.0f ? -1.0f : 1.0f;
+    float norm = (magnitude - deadzone) / (1.0f - deadzone);
+    float curve = keymap.stickCurve;
+    float shaped = curve <= 0.0f ? norm
+        : (1.0f - curve) * norm + curve * norm * norm * norm;
+    return sign * shaped * keymap.stickSensitivity;
+}
+
+- (void)pollTick {
+    if (!self.started) return;
+    horizon_ios_pump_haptics();
+    if (!NCLRKeymap.shared.gamepadEnabled) {
+        // Input switched off: release everything the pad held.
+        horizon_ios_gamepad_feed(0, 0, 0, 0, 0, 0, 0);
+        return;
+    }
+    GCController *controller = self.controller;
+    if (!controller) return;
+    GCExtendedGamepad *pad = controller.extendedGamepad;
+    if (!pad) return;
+    // Horizon's own button order: south, east, west, north, lb, rb, lt, rt,
+    // select, start, ls, rs, dpad up/down/left/right.
+    uint32_t bits = 0;
+    GCControllerButtonInput *touchpadPrimary = nil;
+    if (self.dualSense) {
+        Class dualSenseClass = NSClassFromString(@"GCDualSenseGamepad");
+        if (dualSenseClass && [controller.physicalInputProfile isKindOfClass:dualSenseClass]) {
+            touchpadPrimary = [(id)controller.physicalInputProfile touchpadButtonPrimary];
+        }
+    }
+    BOOL select = pad.buttonOptions.isPressed || (touchpadPrimary && touchpadPrimary.isPressed);
+    if (pad.buttonA.isPressed) bits |= 1u << 0;
+    if (pad.buttonB.isPressed) bits |= 1u << 1;
+    if (pad.buttonX.isPressed) bits |= 1u << 2;
+    if (pad.buttonY.isPressed) bits |= 1u << 3;
+    if (pad.leftShoulder.isPressed) bits |= 1u << 4;
+    if (pad.rightShoulder.isPressed) bits |= 1u << 5;
+    if (pad.leftTrigger.value > 0.5f) bits |= 1u << 6;
+    if (pad.rightTrigger.value > 0.5f) bits |= 1u << 7;
+    if (select) bits |= 1u << 8;
+    if (pad.buttonMenu.isPressed) bits |= 1u << 9;
+    if (pad.leftThumbstickButton.isPressed) bits |= 1u << 10;
+    if (pad.rightThumbstickButton.isPressed) bits |= 1u << 11;
+    if (pad.dpad.up.isPressed) bits |= 1u << 12;
+    if (pad.dpad.down.isPressed) bits |= 1u << 13;
+    if (pad.dpad.left.isPressed) bits |= 1u << 14;
+    if (pad.dpad.right.isPressed) bits |= 1u << 15;
+    horizon_ios_gamepad_feed(bits,
+                             [self shaped:pad.leftThumbstick.xAxis.value],
+                             [self shaped:pad.leftThumbstick.yAxis.value],
+                             [self shaped:pad.rightThumbstick.xAxis.value],
+                             [self shaped:pad.rightThumbstick.yAxis.value],
+                             pad.leftTrigger.value, pad.rightTrigger.value);
+    [self pollMotion];
+}
+
+// The DualSense's own gyroscope, filtered like the device gyro and fed to the
+// same look accumulator, so both sources turn the camera with one sensitivity.
+- (void)pollMotion {
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    if (keymap.gyroSource != 2 || !self.dualSense) return;
+    GCMotion *motion = self.controller.motion;
+    if (!motion) return;
+    if (!motion.sensorsActive) motion.sensorsActive = YES;
+    if (!motion.hasRotationRate) return;
+    GCQuaternion rate = motion.rotationRate;
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval elapsed = self.motionSeeded ? now - self.previousSample : 0;
+    if (elapsed <= 0 || elapsed > 0.1) {
+        self.previousSample = now;
+        self.motionSeeded = YES;
+        self.smoothYaw = self.smoothPitch = 0.0;
+        return;
+    }
+    self.previousSample = now;
+    // Yaw turns around the pad's vertical axis, pitch around the axis across
+    // it; the invert switches fix any sign the player's grip expects.
+    double yawRate = -rate.z;
+    double pitchRate = -rate.x;
+    double speed = hypot(yawRate, pitchRate);
+    double alpha = fmin(0.82, 0.18 + speed * 0.22);
+    self.smoothYaw += alpha * (yawRate - self.smoothYaw);
+    self.smoothPitch += alpha * (pitchRate - self.smoothPitch);
+    double deadzone = keymap.gyroDeadzone;
+    double yaw = fabs(self.smoothYaw) < deadzone ? 0.0 : self.smoothYaw;
+    double pitch = fabs(self.smoothPitch) < deadzone ? 0.0 : self.smoothPitch;
+    if (yaw == 0.0 && pitch == 0.0) return;
+    const double radiansToMouseUnits = 180.0 / (M_PI * 0.15);
+    double scale = elapsed * keymap.gyroSensitivity * radiansToMouseUnits;
+    double dx = (keymap.gyroInvertX ? -yaw : yaw) * scale;
+    double dy = (keymap.gyroInvertY ? -pitch : pitch) * scale;
+    const double maxStep = 24.0;
+    dx = fmax(-maxStep, fmin(maxStep, dx));
+    dy = fmax(-maxStep, fmin(maxStep, dy));
+    horizon_ios_add_motion(dx, dy);
+}
+
+// The settings page's "试一下" button: the pad is only claimed while the
+// game runs, so a test outside a game session claims it just this once.
+- (void)refreshForTest {
+    if (self.controller) return;
+    GCController *wanted = nil;
+    for (GCController *candidate in GCController.controllers) {
+        if (candidate.extendedGamepad) {
+            wanted = candidate;
+            break;
+        }
+    }
+    if (!wanted) return;
+    self.controller = wanted;
+    self.dualSense = [self isDualSense:wanted];
+}
+
+// The engine is per controller: a pad that reconnects gets a fresh one.
+- (CHHapticEngine *)ensureEngine {
+    if (self.engine) return self.engine;
+    GCDeviceHaptics *haptics = self.controller.haptics;
+    if (!haptics) return nil;
+    CHHapticEngine *engine = [haptics createEngineWithLocality:GCHapticLocalityDefault];
+    if (!engine) return nil;
+    engine.playsHapticsOnly = YES;
+    engine.autoShutdownEnabled = YES;
+    __weak typeof(self) weakSelf = self;
+    engine.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        (void)reason;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NCLRGamepad *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.engine != engine) return;
+            strongSelf.engine = nil;
+        });
+    };
+    engine.resetHandler = ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NCLRGamepad *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf.engine startWithCompletionHandler:nil];
+        });
+    };
+    [engine startWithCompletionHandler:^(NSError *error) {
+        if (error) NCLRLog(@"gamepad haptics: %@", error);
+    }];
+    self.engine = engine;
+    return engine;
+}
+
+// One shaped vibration step, played with the DualSense's full haptic range:
+// a transient gives the attack its click, a continuous event carries the body
+// with the player's intensity and fineness settings. `strong` drives the
+// low-frequency handle, `weak` the high-frequency one, `kind` the envelope.
+- (void)playHapticKind:(int)kind strong:(float)strong weak:(float)weak
+                millis:(uint32_t)millis extra:(float)extra {
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    if (!keymap.gamepadEnabled || !keymap.hapticEnabled) return;
+    float intensity = keymap.hapticIntensity;
+    if (intensity <= 0.01f) return;
+    strong = fmaxf(0.0f, fminf(1.0f, strong)) * intensity;
+    weak = fmaxf(0.0f, fminf(1.0f, weak)) * intensity;
+    if (strong + weak <= 0.01f) return;
+    float fine = keymap.hapticSharpness;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CHHapticEngine *engine = [self ensureEngine];
+        if (!engine) return;
+        double seconds = MAX(0.01, (double)millis / 1000.0);
+        float mix = weak / MAX(0.01f, strong + weak);
+        float sharpness = 0.15f + mix * 0.6f + (fine - 0.5f) * 0.4f;
+        sharpness = fmaxf(0.05f, fminf(1.0f, sharpness));
+        float hold, decay;
+        switch (kind) {
+            case 1: hold = 0.35f; decay = 0.65f; break; // hurt: hold, then die
+            case 2: hold = 0.20f; decay = 0.80f; break; // block: short tick
+            case 3: hold = 0.15f; decay = 0.85f; break; // explosion: long roll
+            case 4: hold = 0.55f; decay = 0.45f; break; // totem: swell
+            default: hold = 0.25f; decay = 0.75f; break;
+        }
+        float peak = fmaxf(strong, weak * 0.8f);
+        float bodyPeak = strong * 0.85f + weak * 0.35f;
+        if (extra > 0.0f) {
+            peak = fminf(1.0f, peak + extra * 0.05f);
+            bodyPeak = fminf(1.0f, bodyPeak + extra * 0.06f);
+        }
+        CHHapticEventParameter *tapIntensity = [CHHapticEventParameter
+            parameterWithParameterID:CHHapticEventParameterIDHapticIntensity
+            value:fminf(1.0f, peak * 0.85f)];
+        CHHapticEventParameter *tapSharpness = [CHHapticEventParameter
+            parameterWithParameterID:CHHapticEventParameterIDHapticSharpness
+            value:fminf(1.0f, sharpness + 0.2f)];
+        CHHapticEvent *tap = [[CHHapticEvent alloc]
+            initWithEventType:CHHapticEventTypeTransient
+            parameters:@[tapIntensity, tapSharpness] relativeTime:0.0 duration:0.0];
+        CHHapticEventParameter *bodyIntensity = [CHHapticEventParameter
+            parameterWithParameterID:CHHapticEventParameterIDHapticIntensity
+            value:fminf(1.0f, bodyPeak)];
+        CHHapticEventParameter *bodySharpness = [CHHapticEventParameter
+            parameterWithParameterID:CHHapticEventParameterIDHapticSharpness
+            value:sharpness];
+        CHHapticEvent *body = [[CHHapticEvent alloc]
+            initWithEventType:CHHapticEventTypeContinuous
+            parameters:@[bodyIntensity, bodySharpness] relativeTime:0.0 duration:seconds];
+        CHHapticDynamicParameter *attack = [CHHapticDynamicParameter
+            parameterWithParameterID:CHHapticDynamicParameterIDHapticAttackTimeControl
+            value:0.02f + (1.0f - fine) * 0.05f relativeTime:0.0];
+        CHHapticDynamicParameter *fade = [CHHapticDynamicParameter
+            parameterWithParameterID:CHHapticDynamicParameterIDHapticDecayTimeControl
+            value:MAX(0.05, seconds * decay) relativeTime:seconds * hold];
+        CHHapticDynamicParameter *release = [CHHapticDynamicParameter
+            parameterWithParameterID:CHHapticDynamicParameterIDHapticReleaseTimeControl
+            value:0.05 relativeTime:MAX(0.0, seconds - 0.05)];
+        NSError *error = nil;
+        CHHapticPattern *pattern = [[CHHapticPattern alloc]
+            initWithEvents:@[tap, body] parameters:@[attack, fade, release] error:&error];
+        if (error || !pattern) {
+            NCLRLog(@"gamepad haptic pattern: %@", error);
+            return;
+        }
+        id<CHHapticPatternPlayer> player = [engine createPlayerWithPattern:pattern error:&error];
+        if (error || !player) {
+            NCLRLog(@"gamepad haptic player: %@", error);
+            return;
+        }
+        [player startAtTime:CHHapticTimeImmediate error:&error];
+        if (error) NCLRLog(@"gamepad haptic play: %@", error);
+    });
+}
+@end
+
+// The C bridge the engine calls with each shaped vibration step.
+static void NCLRHapticBridge(int kind, float strong, float weak, uint32_t millis, float extra) {
+    [NCLRGamepad.shared playHapticKind:kind strong:strong weak:weak millis:millis extra:extra];
+}
+
+static void NCLRRunOnMain(dispatch_block_t block) {
+
+// Whether a gamepad is playing right now, for the hardware-input hint that
+// hides the on-screen touch controls.
+static BOOL NCLRGamepadAttached(void) {
+    return NCLRGamepad.shared.attached;
+}
 #pragma mark - Store
 
 @interface NCLRStore : NSObject
@@ -6058,12 +6528,13 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
                                                  : CAFrameRateRangeMake(30, 60, 60);
     [display addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     NCLRKeymap *keymap = NCLRKeymap.shared;
-    if (keymap.gyroEnabled) {
+    if (keymap.gyroSource == 1) {
         [NCLRGyro.shared startWithScene:launcherWindow.windowScene
                             sensitivity:keymap.gyroSensitivity
                                 invertX:keymap.gyroInvertX
                                 invertY:keymap.gyroInvertY];
     }
+    NCLRGyroDeadzone = keymap.gyroDeadzone;
     // The engine reports load failures on stderr; on a phone that goes to the
     // system log, which the person cannot read. Keep a copy beside the game
     // files so a failing world can be diagnosed from the device.
@@ -6077,6 +6548,8 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
         fflush(stderr);
     }
     [[NCLRHardwareInput shared] start];
+    [NCLRGamepad.shared start];
+    horizon_ios_set_haptic_hook(&NCLRHapticBridge);
     // The engine picks HDR10 whenever the surface's colorspaces list it, and an
     // SDR panel can still list it; on those screens the HDR10 frame presented
     // black. "off" matches no HDR output name, so the renderer stays SDR.
@@ -6100,6 +6573,8 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     self.joinVerified = NO;
     self.banChecked = NO;
     NCLRLog(@"engine returned %d", result);
+    horizon_ios_set_haptic_hook(NULL);
+    [NCLRGamepad.shared stop];
     [[NCLRHardwareInput shared] stop];
     [NCLRGyro.shared stop];
     [display invalidate];
@@ -7088,8 +7563,25 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
 @property (nonatomic, strong) UIView *editorInspector;
 @property (nonatomic, strong) NSLayoutConstraint *inspectorWidth;
 @property (nonatomic, strong) UISlider *gyroSlider;
+@property (nonatomic, strong) UISegmentedControl *gyroSourceControl;
+@property (nonatomic, strong) UISlider *gyroDeadzoneSlider;
+@property (nonatomic, strong) UILabel *gyroDeadzoneValue;
 @property (nonatomic, strong) UISwitch *gyroInvertXSwitch;
 @property (nonatomic, strong) UISwitch *gyroInvertYSwitch;
+@property (nonatomic, strong) UISwitch *gamepadEnabledSwitch;
+@property (nonatomic, strong) UISwitch *hapticEnabledSwitch;
+@property (nonatomic, strong) UISlider *hapticIntensitySlider;
+@property (nonatomic, strong) UILabel *hapticIntensityValue;
+@property (nonatomic, strong) UISlider *hapticSharpnessSlider;
+@property (nonatomic, strong) UILabel *hapticSharpnessValue;
+@property (nonatomic, strong) UIButton *hapticTestButton;
+@property (nonatomic, strong) UISlider *stickDeadzoneSlider;
+@property (nonatomic, strong) UILabel *stickDeadzoneValue;
+@property (nonatomic, strong) UISlider *stickSensitivitySlider;
+@property (nonatomic, strong) UILabel *stickSensitivityValue;
+@property (nonatomic, strong) UISlider *stickCurveSlider;
+@property (nonatomic, strong) UILabel *stickCurveValue;
+@property (nonatomic, strong) UISwitch *hudHiddenSwitch;
 @property (nonatomic, strong) UISwitch *mouseInvertXSwitch;
 @property (nonatomic, strong) UISwitch *mouseInvertYSwitch;
 @property (nonatomic, strong) UISwitch *mouseSwapAxesSwitch;
@@ -7411,7 +7903,7 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     self.view.backgroundColor = NCLRCanvas();
     self.stack.spacing = 12;
     [self.stack addArrangedSubview:[self headerWithTitle:@"触控编辑"
-                                                subtitle:@"拖动按键调整位置，接入键鼠时自动隐藏触控键"
+                                                subtitle:@"拖动按键调整位置，接入键鼠或 DualSense 时自动隐藏触控键"
                                              actionTitle:nil action:nil]];
 
     UIView *menu = [self card];
@@ -7822,7 +8314,9 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
                                      action:@selector(editKeyboardOverlay) primary:NO];
     [self.stack addArrangedSubview:keyboardLayout];
     [self.stack addArrangedSubview:[self gyroCard]];
+    [self.stack addArrangedSubview:[self gamepadCard]];
     [self.stack addArrangedSubview:[self mouseCard]];
+    [self.stack addArrangedSubview:[self hudCard]];
     [self.stack addArrangedSubview:menu];
 
     UIButton *save = [self button:@"保存" action:@selector(saveKeymap) primary:YES];
@@ -7896,20 +8390,23 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"gyroscope"]];
     icon.tintColor = NCLRAccent();
     icon.contentMode = UIViewContentModeScaleAspectFit;
-    UISwitch *enabled = [[UISwitch alloc] init];
-    enabled.onTintColor = NCLRAccent();
-    enabled.on = NCLRKeymap.shared.gyroEnabled;
-    enabled.accessibilityLabel = @"启用陀螺仪视角";
-    [enabled addTarget:self action:@selector(gyroToggled:) forControlEvents:UIControlEventValueChanged];
+    self.gyroSourceControl = [[UISegmentedControl alloc]
+        initWithItems:@[@"关闭", @"设备", @"DualSense"]];
+    self.gyroSourceControl.selectedSegmentIndex = NCLRKeymap.shared.gyroSource;
+    self.gyroSourceControl.accessibilityLabel = @"陀螺仪来源";
+    [self.gyroSourceControl addTarget:self action:@selector(gyroSourceChanged:)
+                     forControlEvents:UIControlEventValueChanged];
     UIView *spacer = [UIView new];
-    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:@[icon, title, spacer, enabled]];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:
+        @[icon, title, spacer, self.gyroSourceControl]];
     header.alignment = UIStackViewAlignmentCenter;
     header.spacing = 10;
+    BOOL gyroOn = NCLRKeymap.shared.gyroSource != 0;
     self.gyroSlider = [[UISlider alloc] init];
     self.gyroSlider.minimumValue = 0.25;
     self.gyroSlider.maximumValue = 2.5;
     self.gyroSlider.value = NCLRKeymap.shared.gyroSensitivity;
-    self.gyroSlider.enabled = enabled.on;
+    self.gyroSlider.enabled = gyroOn;
     self.gyroSlider.minimumTrackTintColor = NCLRAccent();
     self.gyroSlider.accessibilityLabel = @"陀螺仪灵敏度";
     [self.gyroSlider addTarget:self action:@selector(gyroSensitivityChanged:) forControlEvents:UIControlEventValueChanged];
@@ -7920,13 +8417,32 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[caption, self.gyroSlider, self.gyroValue]];
     row.alignment = UIStackViewAlignmentCenter;
     row.spacing = 10;
+    self.gyroDeadzoneSlider = [[UISlider alloc] init];
+    self.gyroDeadzoneSlider.minimumValue = 0.0;
+    self.gyroDeadzoneSlider.maximumValue = 0.05;
+    self.gyroDeadzoneSlider.value = NCLRKeymap.shared.gyroDeadzone;
+    self.gyroDeadzoneSlider.enabled = gyroOn;
+    self.gyroDeadzoneSlider.minimumTrackTintColor = NCLRAccent();
+    self.gyroDeadzoneSlider.accessibilityLabel = @"陀螺仪死区";
+    [self.gyroDeadzoneSlider addTarget:self action:@selector(gyroDeadzoneChanged:)
+                      forControlEvents:UIControlEventValueChanged];
+    UILabel *deadzoneCaption = [self label:@"死区" size:12 weight:UIFontWeightMedium
+                                     color:NCLRColor(0.76, 0.76, 0.76, 1)];
+    self.gyroDeadzoneValue = [self label:[NSString stringWithFormat:@"%.3f", self.gyroDeadzoneSlider.value]
+                                    size:12 weight:UIFontWeightSemibold color:NCLRAccent()];
+    self.gyroDeadzoneValue.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    UIStackView *deadzoneRow = [[UIStackView alloc] initWithArrangedSubviews:
+        @[deadzoneCaption, self.gyroDeadzoneSlider, self.gyroDeadzoneValue]];
+    deadzoneRow.alignment = UIStackViewAlignmentCenter;
+    deadzoneRow.spacing = 10;
     self.gyroInvertXSwitch = [self gyroAxisSwitch:NCLRKeymap.shared.gyroInvertX
-                                          label:@"反转 X 轴（左右）" enabled:enabled.on];
+                                          label:@"反转 X 轴（左右）" enabled:gyroOn];
     self.gyroInvertYSwitch = [self gyroAxisSwitch:NCLRKeymap.shared.gyroInvertY
-                                          label:@"反转 Y 轴（上下）" enabled:enabled.on];
+                                          label:@"反转 Y 轴（上下）" enabled:gyroOn];
     UIStackView *invertXRow = [self gyroAxisRow:self.gyroInvertXSwitch];
     UIStackView *invertYRow = [self gyroAxisRow:self.gyroInvertYSwitch];
-    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[header, row, invertXRow, invertYRow]];
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:
+        @[header, row, deadzoneRow, invertXRow, invertYRow]];
     content.axis = UILayoutConstraintAxisVertical;
     content.spacing = 5;
     content.translatesAutoresizingMaskIntoConstraints = NO;
@@ -7935,6 +8451,7 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
         [icon.widthAnchor constraintEqualToConstant:22],
         [icon.heightAnchor constraintEqualToConstant:22],
         [self.gyroValue.widthAnchor constraintEqualToConstant:42],
+        [self.gyroDeadzoneValue.widthAnchor constraintEqualToConstant:42],
         [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
         [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
         [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
@@ -7942,11 +8459,12 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     ]];
     CMMotionManager *motion = [CMMotionManager new];
     if (!motion.gyroAvailable) {
-        enabled.enabled = NO;
-        self.gyroSlider.enabled = NO;
-        self.gyroInvertXSwitch.enabled = NO;
-        self.gyroInvertYSwitch.enabled = NO;
-        title.text = @"此设备不支持陀螺仪";
+        [self.gyroSourceControl setEnabled:NO forSegmentAtIndex:1];
+        if (NCLRKeymap.shared.gyroSource == 1) {
+            self.gyroSourceControl.selectedSegmentIndex = 0;
+            NCLRKeymap.shared.gyroSource = 0;
+            [self applyGyroSourceState];
+        }
     }
     return card;
 }
@@ -7976,6 +8494,242 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     keymap.gyroInvertX = self.gyroInvertXSwitch.on;
     keymap.gyroInvertY = self.gyroInvertYSwitch.on;
     [keymap save];
+}
+
+// DualSense 手柄卡片：开关、细腻震动与摇杆参数。震动走 CoreHaptics（触感
+// 引擎），DualSense 的马达能还原完整的强度与锐度包络。
+- (UIView *)gamepadCard {
+    UIView *card = [self card];
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    UILabel *title = [self label:@"DualSense 手柄" size:15 weight:UIFontWeightSemibold
+                            color:NCLRColor(0.94, 0.94, 0.94, 1)];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"gamecontroller.fill"]];
+    icon.tintColor = NCLRAccent();
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    self.gamepadEnabledSwitch = [[UISwitch alloc] init];
+    self.gamepadEnabledSwitch.on = keymap.gamepadEnabled;
+    self.gamepadEnabledSwitch.onTintColor = NCLRAccent();
+    self.gamepadEnabledSwitch.accessibilityLabel = @"启用手柄输入";
+    [self.gamepadEnabledSwitch addTarget:self action:@selector(gamepadEnabledChanged:)
+                        forControlEvents:UIControlEventValueChanged];
+    UIView *spacer = [UIView new];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:
+        @[icon, title, spacer, self.gamepadEnabledSwitch]];
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 10;
+
+    UILabel *hapticTitle = [self label:@"细腻震动" size:12 weight:UIFontWeightSemibold
+                                  color:NCLRColor(0.86, 0.86, 0.86, 1)];
+    self.hapticEnabledSwitch = [[UISwitch alloc] init];
+    self.hapticEnabledSwitch.on = keymap.hapticEnabled;
+    self.hapticEnabledSwitch.onTintColor = NCLRAccent();
+    self.hapticEnabledSwitch.accessibilityLabel = @"启用手柄震动";
+    [self.hapticEnabledSwitch addTarget:self action:@selector(hapticEnabledChanged:)
+                       forControlEvents:UIControlEventValueChanged];
+    self.hapticTestButton = [self button:@"试一下" action:@selector(hapticTestTapped) primary:NO];
+    UIStackView *hapticHeader = [[UIStackView alloc] initWithArrangedSubviews:
+        @[hapticTitle, [UIView new], self.hapticTestButton, self.hapticEnabledSwitch]];
+    hapticHeader.alignment = UIStackViewAlignmentCenter;
+    hapticHeader.spacing = 10;
+
+    self.hapticIntensitySlider = [self sliderWithMin:0.0 max:1.5 value:keymap.hapticIntensity
+                                            label:@"震动强度"];
+    [self.hapticIntensitySlider addTarget:self action:@selector(hapticIntensityChanged:)
+                         forControlEvents:UIControlEventValueChanged];
+    self.hapticIntensityValue = [self valueLabelForSlider:self.hapticIntensitySlider digits:2 suffix:@""];
+    self.hapticSharpnessSlider = [self sliderWithMin:0.0 max:1.0 value:keymap.hapticSharpness
+                                              label:@"细腻度"];
+    [self.hapticSharpnessSlider addTarget:self action:@selector(hapticSharpnessChanged:)
+                         forControlEvents:UIControlEventValueChanged];
+    self.hapticSharpnessValue = [self valueLabelForSlider:self.hapticSharpnessSlider digits:2 suffix:@""];
+    UILabel *hapticHint = [self label:@"强度控制总体力道，细腻度越高触感越清脆锐利，越低越圆润绵长。"
+                                 size:11 weight:UIFontWeightRegular
+                                color:NCLRColor(0.66, 0.66, 0.66, 1)];
+    hapticHint.numberOfLines = 0;
+
+    UILabel *stickTitle = [self label:@"摇杆" size:12 weight:UIFontWeightSemibold
+                                 color:NCLRColor(0.86, 0.86, 0.86, 1)];
+    self.stickDeadzoneSlider = [self sliderWithMin:0.0 max:0.5 value:keymap.stickDeadzone
+                                             label:@"死区"];
+    [self.stickDeadzoneSlider addTarget:self action:@selector(stickDeadzoneChanged:)
+                       forControlEvents:UIControlEventValueChanged];
+    self.stickDeadzoneValue = [self valueLabelForSlider:self.stickDeadzoneSlider digits:2 suffix:@""];
+    self.stickSensitivitySlider = [self sliderWithMin:0.25 max:3.0 value:keymap.stickSensitivity
+                                                label:@"灵敏度"];
+    [self.stickSensitivitySlider addTarget:self action:@selector(stickSensitivityChanged:)
+                          forControlEvents:UIControlEventValueChanged];
+    self.stickSensitivityValue = [self valueLabelForSlider:self.stickSensitivitySlider digits:2 suffix:@"×"];
+    self.stickCurveSlider = [self sliderWithMin:0.0 max:1.0 value:keymap.stickCurve
+                                          label:@"响应曲线"];
+    [self.stickCurveSlider addTarget:self action:@selector(stickCurveChanged:)
+                    forControlEvents:UIControlEventValueChanged];
+    self.stickCurveValue = [self valueLabelForSlider:self.stickCurveSlider digits:2 suffix:@""];
+    UILabel *stickHint = [self label:@"曲线 0 为线性，越大起步越柔、推满越急。"
+                                size:11 weight:UIFontWeightRegular
+                               color:NCLRColor(0.66, 0.66, 0.66, 1)];
+    stickHint.numberOfLines = 0;
+
+    UIStackView *intensityRow = [self sliderRow:@"强度"
+                                        slider:self.hapticIntensitySlider
+                                          value:self.hapticIntensityValue];
+    UIStackView *sharpnessRow = [self sliderRow:@"细腻度"
+                                         slider:self.hapticSharpnessSlider
+                                           value:self.hapticSharpnessValue];
+    UIStackView *deadzoneRow = [self sliderRow:@"死区"
+                                        slider:self.stickDeadzoneSlider
+                                          value:self.stickDeadzoneValue];
+    UIStackView *sensitivityRow = [self sliderRow:@"灵敏度"
+                                           slider:self.stickSensitivitySlider
+                                             value:self.stickSensitivityValue];
+    UIStackView *curveRow = [self sliderRow:@"响应曲线"
+                                     slider:self.stickCurveSlider
+                                       value:self.stickCurveValue];
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:
+        @[header, hapticHeader, intensityRow, sharpnessRow, hapticHint,
+          stickTitle, deadzoneRow, sensitivityRow, curveRow, stickHint]];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 6;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.widthAnchor constraintEqualToConstant:22],
+        [icon.heightAnchor constraintEqualToConstant:22],
+        [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
+        [content.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10],
+    ]];
+    return card;
+}
+
+// 触控 HUD 总开关：一个选项卡关掉所有屏幕上的手柄 HUD（内置触控键与
+// Bedrock 触控模组），接 DualSense 后整块屏幕都留给画面。
+- (UIView *)hudCard {
+    UIView *card = [self card];
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    UILabel *title = [self label:@"手柄 HUD 显示" size:15 weight:UIFontWeightSemibold
+                            color:NCLRColor(0.94, 0.94, 0.94, 1)];
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"rectangle.slash"]];
+    icon.tintColor = NCLRAccent();
+    icon.contentMode = UIViewContentModeScaleAspectFit;
+    self.hudHiddenSwitch = [[UISwitch alloc] init];
+    self.hudHiddenSwitch.on = keymap.hudHidden;
+    self.hudHiddenSwitch.onTintColor = NCLRAccent();
+    self.hudHiddenSwitch.accessibilityLabel = @"关闭全部触控 HUD";
+    [self.hudHiddenSwitch addTarget:self action:@selector(hudHiddenChanged:)
+                   forControlEvents:UIControlEventValueChanged];
+    UIView *spacer = [UIView new];
+    UIStackView *header = [[UIStackView alloc] initWithArrangedSubviews:
+        @[icon, title, spacer, self.hudHiddenSwitch]];
+    header.alignment = UIStackViewAlignmentCenter;
+    header.spacing = 10;
+    UILabel *hint = [self label:@"开启后隐藏全部屏幕上的触控按键与 Bedrock 触控模组 HUD；接入键鼠或 DualSense 时也会自动隐藏内置触控键。模组开关下次启动生效。"
+                            size:11 weight:UIFontWeightRegular
+                           color:NCLRColor(0.66, 0.66, 0.66, 1)];
+    hint.numberOfLines = 0;
+    UIStackView *content = [[UIStackView alloc] initWithArrangedSubviews:@[header, hint]];
+    content.axis = UILayoutConstraintAxisVertical;
+    content.spacing = 6;
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [card addSubview:content];
+    [NSLayoutConstraint activateConstraints:@[
+        [icon.widthAnchor constraintEqualToConstant:22],
+        [icon.heightAnchor constraintEqualToConstant:22],
+        [content.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:14],
+        [content.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-14],
+        [content.topAnchor constraintEqualToAnchor:card.topAnchor constant:10],
+        [content.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-10],
+    ]];
+    return card;
+}
+
+- (UISlider *)sliderWithMin:(float)min max:(float)max value:(float)value label:(NSString *)label {
+    UISlider *slider = [[UISlider alloc] init];
+    slider.minimumValue = min;
+    slider.maximumValue = max;
+    slider.value = value;
+    slider.minimumTrackTintColor = NCLRAccent();
+    slider.accessibilityLabel = label;
+    return slider;
+}
+
+- (UILabel *)valueLabelForSlider:(UISlider *)slider digits:(NSInteger)digits suffix:(NSString *)suffix {
+    UILabel *label = [self label:[NSString stringWithFormat:@"%.*f%@", (int)digits, slider.value, suffix]
+                            size:12 weight:UIFontWeightSemibold color:NCLRAccent()];
+    label.font = [UIFont monospacedDigitSystemFontOfSize:12 weight:UIFontWeightSemibold];
+    return label;
+}
+
+- (UIStackView *)sliderRow:(NSString *)caption slider:(UISlider *)slider value:(UILabel *)value {
+    UILabel *label = [self label:caption size:12 weight:UIFontWeightMedium
+                            color:NCLRColor(0.76, 0.76, 0.76, 1)];
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[label, slider, value]];
+    row.alignment = UIStackViewAlignmentCenter;
+    row.spacing = 10;
+    [value.widthAnchor constraintEqualToConstant:46].active = YES;
+    [label.widthAnchor constraintEqualToConstant:64].active = YES;
+    return row;
+}
+
+- (void)gamepadEnabledChanged:(UISwitch *)sender {
+    NCLRKeymap.shared.gamepadEnabled = sender.on;
+    [NCLRKeymap.shared save];
+}
+
+- (void)hapticEnabledChanged:(UISwitch *)sender {
+    NCLRKeymap.shared.hapticEnabled = sender.on;
+    [NCLRKeymap.shared save];
+}
+
+- (void)hapticIntensityChanged:(UISlider *)sender {
+    self.hapticIntensityValue.text = [NSString stringWithFormat:@"%.2f", sender.value];
+    NCLRKeymap.shared.hapticIntensity = sender.value;
+    [NCLRKeymap.shared save];
+}
+
+- (void)hapticSharpnessChanged:(UISlider *)sender {
+    self.hapticSharpnessValue.text = [NSString stringWithFormat:@"%.2f", sender.value];
+    NCLRKeymap.shared.hapticSharpness = sender.value;
+    [NCLRKeymap.shared save];
+}
+
+- (void)stickDeadzoneChanged:(UISlider *)sender {
+    self.stickDeadzoneValue.text = [NSString stringWithFormat:@"%.2f", sender.value];
+    NCLRKeymap.shared.stickDeadzone = sender.value;
+    [NCLRKeymap.shared save];
+}
+
+- (void)stickSensitivityChanged:(UISlider *)sender {
+    self.stickSensitivityValue.text = [NSString stringWithFormat:@"%.2f×", sender.value];
+    NCLRKeymap.shared.stickSensitivity = sender.value;
+    [NCLRKeymap.shared save];
+}
+
+- (void)stickCurveChanged:(UISlider *)sender {
+    self.stickCurveValue.text = [NSString stringWithFormat:@"%.2f", sender.value];
+    NCLRKeymap.shared.stickCurve = sender.value;
+    [NCLRKeymap.shared save];
+}
+
+// 试震：按当前强度与细腻度播放一次「受伤」和一次「方块破坏」。
+- (void)hapticTestTapped {
+    [NCLRGamepad.shared refreshForTest];
+    [NCLRGamepad.shared playHapticKind:1 strong:0.8 weak:0.6 millis:300 extra:2.0];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        [NCLRGamepad.shared playHapticKind:2 strong:0.6 weak:0.6 millis:120 extra:0];
+    });
+}
+
+- (void)hudHiddenChanged:(UISwitch *)sender {
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    keymap.hudHidden = sender.on;
+    NCLRHudHidden = sender.on;
+    [keymap save];
+    // The built-in touchpad hides through the hardware-input hint; the
+    // Bedrock touch mod hides by switching it off for the next launch.
+    NCLRWriteModSwitch(@"touch_controller", !sender.on, sender.on ? NO : YES);
+    [NCLRHardwareInput.shared refreshDevices];
 }
 
 - (UIView *)mouseCard {
@@ -8084,6 +8838,29 @@ static NSString *const kFHMAnnouncementConfirmedKey = @"cn.mcfhm.launcher.announ
     self.gyroSlider.enabled = sender.on;
     self.gyroInvertXSwitch.enabled = sender.on;
     self.gyroInvertYSwitch.enabled = sender.on;
+    [NCLRKeymap.shared save];
+}
+
+- (void)applyGyroSourceState {
+    BOOL on = NCLRKeymap.shared.gyroSource != 0;
+    self.gyroSlider.enabled = on;
+    self.gyroDeadzoneSlider.enabled = on;
+    self.gyroInvertXSwitch.enabled = on;
+    self.gyroInvertYSwitch.enabled = on;
+}
+
+- (void)gyroSourceChanged:(UISegmentedControl *)sender {
+    NCLRKeymap *keymap = NCLRKeymap.shared;
+    keymap.gyroSource = sender.selectedSegmentIndex;
+    keymap.gyroEnabled = keymap.gyroSource != 0;
+    [self applyGyroSourceState];
+    [keymap save];
+}
+
+- (void)gyroDeadzoneChanged:(UISlider *)sender {
+    self.gyroDeadzoneValue.text = [NSString stringWithFormat:@"%.3f", sender.value];
+    NCLRKeymap.shared.gyroDeadzone = sender.value;
+    NCLRGyroDeadzone = sender.value;
     [NCLRKeymap.shared save];
 }
 
