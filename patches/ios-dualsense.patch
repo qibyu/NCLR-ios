@@ -1,8 +1,8 @@
 diff --git a/crates/horizon-client/src/entry.rs b/crates/horizon-client/src/entry.rs
-index b20da24..9f1c7a3 100644
+index baf9a1d..fbd636e 100644
 --- a/crates/horizon-client/src/entry.rs
 +++ b/crates/horizon-client/src/entry.rs
-@@ -109,6 +109,81 @@ pub fn ios_pointer_hidden() -> bool {
+@@ -110,6 +110,89 @@ pub fn ios_pointer_hidden() -> bool {
      IOS_POINTER_HIDDEN.load(Ordering::SeqCst)
  }
  
@@ -21,16 +21,21 @@ index b20da24..9f1c7a3 100644
 +#[cfg(target_os = "ios")]
 +static IOS_PAD_DUALSENSE: AtomicBool = AtomicBool::new(false);
 +
-+/// The haptic bridge the native shell registers once the game starts. `kind`
++/// One shaped haptic event the shell plays on the controller's haptics. `kind`
 +/// numbers the `Rumble` variants, `strong` and `weak` are one shaped step's
 +/// levels, `millis` its length and `extra` the event's own strength (damage
 +/// taken, an explosion's nearness).
 +#[cfg(target_os = "ios")]
-+pub type IosHapticHook =
-+    unsafe extern "C" fn(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32);
++pub struct IosHapticEvent {
++    pub kind: i32,
++    pub strong: f32,
++    pub weak: f32,
++    pub millis: u32,
++    pub extra: f32,
++}
 +
 +#[cfg(target_os = "ios")]
-+static IOS_HAPTIC_HOOK: std::sync::Mutex<Option<IosHapticHook>> = std::sync::Mutex::new(None);
++static IOS_HAPTIC_QUEUE: std::sync::Mutex<Vec<IosHapticEvent>> = std::sync::Mutex::new(Vec::new());
 +
 +/// A GCController snapshot from the UIKit shell, polled at the display rate;
 +/// the pad code reads it once per frame.
@@ -65,27 +70,30 @@ index b20da24..9f1c7a3 100644
 +    IOS_PAD_DUALSENSE.load(Ordering::SeqCst)
 +}
 +
++/// Queues one shaped vibration step for the shell. The shell drains the queue
++/// through `horizon_ios_pump_haptics` every frame, so this library never calls
++/// a C function pointer itself and `#![forbid(unsafe_code)]` stays intact.
 +#[cfg(target_os = "ios")]
-+pub fn set_ios_haptic_hook(hook: Option<IosHapticHook>) {
-+    if let Ok(mut slot) = IOS_HAPTIC_HOOK.lock() {
-+        *slot = hook;
++pub fn add_ios_haptic(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32) {
++    if let Ok(mut queue) = IOS_HAPTIC_QUEUE.lock() {
++        if queue.len() < 128 {
++            queue.push(IosHapticEvent { kind, strong, weak, millis, extra });
++        }
 +    }
 +}
 +
-+/// One shaped vibration step, played on the controller's haptics by the shell.
 +#[cfg(target_os = "ios")]
-+pub(crate) fn ios_haptic(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32) {
-+    let hook = IOS_HAPTIC_HOOK.lock().ok().and_then(|slot| *slot);
-+    if let Some(hook) = hook {
-+        unsafe { hook(kind, strong, weak, millis, extra) };
-+    }
++pub fn take_ios_haptic() -> Vec<IosHapticEvent> {
++    IOS_HAPTIC_QUEUE
++        .lock()
++        .map_or_else(|_| Vec::new(), |mut queue| queue.drain(..).collect())
 +}
 +
  /// iOS startup: the app has no command line, so the shell supplies the resource
  /// directory and the writable game directory. The synthetic command line is
  /// accepted by the same parser the desktop executable uses.
 diff --git a/crates/horizon-client/src/game/interface/pad/mod.rs b/crates/horizon-client/src/game/interface/pad/mod.rs
-index 9289a31..d8b4c52 100644
+index 9289a31..3f732b4 100644
 --- a/crates/horizon-client/src/game/interface/pad/mod.rs
 +++ b/crates/horizon-client/src/game/interface/pad/mod.rs
 @@ -54,6 +54,10 @@ pub(super) struct Pads {
@@ -99,7 +107,9 @@ index 9289a31..d8b4c52 100644
      /// The virtual pad of `horizon-ctl pad`.
      injected: PadState,
      /// The virtual pad came from the on-screen touch controls, not a pad.
-@@ -206,9 +206,39 @@ mod hardware {
+@@ -204,11 +208,41 @@ pub(in crate::game) enum PadEvent {
+ #[cfg(not(feature = "controllers"))]
+ mod hardware {
      use super::{super::Game, Pads};
 -    use horizon_client::gamepad::{PadState, Pulse, Rumble};
 +    use horizon_client::gamepad::{GlyphStyle, PadState, Pulse, Rumble};
@@ -140,7 +150,7 @@ index 9289a31..d8b4c52 100644
              PadState::default()
          }
          pub(in crate::game) fn release_hardware(&mut self) {}
-@@ -264,8 +264,52 @@ mod hardware {
+@@ -264,8 +298,52 @@ mod hardware {
          pub(super) fn pad_output_off(&mut self) {}
          pub(super) fn pad_output_frame(&mut self) {}
          pub(in crate::game) fn pad_close_output(&mut self) {}
@@ -170,7 +180,7 @@ index 9289a31..d8b4c52 100644
 +                    _ => 0.0,
 +                };
 +                for step in rumble.shape() {
-+                    crate::entry::ios_haptic(kind, step.strong, step.weak, step.millis, extra);
++                    crate::entry::add_ios_haptic(kind, step.strong, step.weak, step.millis, extra);
 +                }
 +            }
 +            #[cfg(not(target_os = "ios"))]
