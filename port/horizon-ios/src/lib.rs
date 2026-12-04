@@ -95,6 +95,54 @@ pub extern "C" fn horizon_ios_text_commit(value: *const c_char) {
     let _ = value;
 }
 
+/// A gamepad snapshot from the UIKit shell (`NCLRGamepad`): the button bits in
+/// `Button` order, the two sticks (`[x, y]`, up positive) and the triggers
+/// (0..1). Polled at the display rate; the pad code reads it once per frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn horizon_ios_gamepad_feed(
+    buttons: u32,
+    lx: f32,
+    ly: f32,
+    rx: f32,
+    ry: f32,
+    lt: f32,
+    rt: f32,
+) {
+    #[cfg(target_os = "ios")]
+    horizon_client::entry::feed_ios_pad(horizon_client::gamepad::PadState {
+        buttons,
+        left: [lx, ly],
+        right: [rx, ry],
+        triggers: [lt, rt],
+    });
+    #[cfg(not(target_os = "ios"))]
+    let _ = (buttons, lx, ly, rx, ry, lt, rt);
+}
+
+/// Whether the shell currently has a controller, and whether it is a DualSense
+/// (its glyphs, motion source and haptics are the DualSense's).
+#[unsafe(no_mangle)]
+pub extern "C" fn horizon_ios_gamepad_attached(attached: i32, dualsense: i32) {
+    #[cfg(target_os = "ios")]
+    horizon_client::entry::set_ios_pad_attached(attached != 0, dualsense != 0);
+    #[cfg(not(target_os = "ios"))]
+    let _ = (attached, dualsense);
+}
+
+/// The haptic bridge the shell registers once the game starts. `kind` numbers
+/// the `Rumble` variants, `strong`/`weak` are one shaped step's levels,
+/// `millis` its length, `extra` the event's own strength.
+pub type IosHapticHook =
+    unsafe extern "C" fn(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn horizon_ios_set_haptic_hook(hook: Option<IosHapticHook>) {
+    #[cfg(target_os = "ios")]
+    horizon_client::entry::set_ios_haptic_hook(hook);
+    #[cfg(not(target_os = "ios"))]
+    let _ = hook;
+}
+
 /// Hands the text-input view to the UIKit shell. While these hooks are
 /// installed, `set_ime_allowed` shows the shell's IME-capable view (a real
 /// UITextView, so a Chinese keyboard can compose) instead of winit's plain
