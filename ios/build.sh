@@ -76,6 +76,7 @@ nclr_compile_ios_sources "$MAIN_SOURCE" "$OUT/Objects"
     -framework AVFoundation \
     -framework SceneKit \
     -framework CoreMotion \
+    -framework CoreHaptics \
     -framework GameController \
     "${IOS_OBJECTS[@]}" \
     "$STATIC_LIB" \
