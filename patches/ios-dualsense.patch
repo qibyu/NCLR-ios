@@ -1,0 +1,196 @@
+diff --git a/crates/horizon-client/src/entry.rs b/crates/horizon-client/src/entry.rs
+index b20da24..9f1c7a3 100644
+--- a/crates/horizon-client/src/entry.rs
++++ b/crates/horizon-client/src/entry.rs
+@@ -109,6 +109,81 @@ pub fn ios_pointer_hidden() -> bool {
+     IOS_POINTER_HIDDEN.load(Ordering::SeqCst)
+ }
+ 
++#[cfg(target_os = "ios")]
++static IOS_PAD_STATE: std::sync::Mutex<horizon_client_input::gamepad::PadState> =
++    std::sync::Mutex::new(horizon_client_input::gamepad::PadState {
++        buttons: 0,
++        left: [0.0; 2],
++        right: [0.0; 2],
++        triggers: [0.0; 2],
++    });
++
++#[cfg(target_os = "ios")]
++static IOS_PAD_ATTACHED: AtomicBool = AtomicBool::new(false);
++
++#[cfg(target_os = "ios")]
++static IOS_PAD_DUALSENSE: AtomicBool = AtomicBool::new(false);
++
++/// The haptic bridge the native shell registers once the game starts. `kind`
++/// numbers the `Rumble` variants, `strong` and `weak` are one shaped step's
++/// levels, `millis` its length and `extra` the event's own strength (damage
++/// taken, an explosion's nearness).
++#[cfg(target_os = "ios")]
++pub type IosHapticHook =
++    unsafe extern "C" fn(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32);
++
++#[cfg(target_os = "ios")]
++static IOS_HAPTIC_HOOK: std::sync::Mutex<Option<IosHapticHook>> = std::sync::Mutex::new(None);
++
++/// A GCController snapshot from the UIKit shell, polled at the display rate;
++/// the pad code reads it once per frame.
++#[cfg(target_os = "ios")]
++pub fn feed_ios_pad(state: horizon_client_input::gamepad::PadState) {
++    if let Ok(mut stored) = IOS_PAD_STATE.lock() {
++        *stored = state;
++    }
++}
++
++#[cfg(target_os = "ios")]
++pub(crate) fn take_ios_pad() -> horizon_client_input::gamepad::PadState {
++    IOS_PAD_STATE.lock().map_or_else(
++        |_| horizon_client_input::gamepad::PadState::default(),
++        |state| *state,
++    )
++}
++
++#[cfg(target_os = "ios")]
++pub fn set_ios_pad_attached(attached: bool, dualsense: bool) {
++    IOS_PAD_ATTACHED.store(attached, Ordering::SeqCst);
++    IOS_PAD_DUALSENSE.store(dualsense, Ordering::SeqCst);
++}
++
++#[cfg(target_os = "ios")]
++pub(crate) fn ios_pad_attached() -> bool {
++    IOS_PAD_ATTACHED.load(Ordering::SeqCst)
++}
++
++#[cfg(target_os = "ios")]
++pub(crate) fn ios_pad_dualsense() -> bool {
++    IOS_PAD_DUALSENSE.load(Ordering::SeqCst)
++}
++
++#[cfg(target_os = "ios")]
++pub fn set_ios_haptic_hook(hook: Option<IosHapticHook>) {
++    if let Ok(mut slot) = IOS_HAPTIC_HOOK.lock() {
++        *slot = hook;
++    }
++}
++
++/// One shaped vibration step, played on the controller's haptics by the shell.
++#[cfg(target_os = "ios")]
++pub(crate) fn ios_haptic(kind: i32, strong: f32, weak: f32, millis: u32, extra: f32) {
++    let hook = IOS_HAPTIC_HOOK.lock().ok().and_then(|slot| *slot);
++    if let Some(hook) = hook {
++        unsafe { hook(kind, strong, weak, millis, extra) };
++    }
++}
++
+ /// iOS startup: the app has no command line, so the shell supplies the resource
+ /// directory and the writable game directory. The synthetic command line is
+ /// accepted by the same parser the desktop executable uses.
+diff --git a/crates/horizon-client/src/game/interface/pad/mod.rs b/crates/horizon-client/src/game/interface/pad/mod.rs
+index 9289a31..d8b4c52 100644
+--- a/crates/horizon-client/src/game/interface/pad/mod.rs
++++ b/crates/horizon-client/src/game/interface/pad/mod.rs
+@@ -54,6 +54,10 @@ pub(super) struct Pads {
+     /// The real controllers and the DualSense's output.
+     #[cfg(feature = "controllers")]
+     devices: hardware::Devices,
++    /// Whether the iOS shell reported a controller at the last read; `read`
++    /// pushes the connection notice when this edge changes.
++    #[cfg(target_os = "ios")]
++    ios_pad_known: bool,
+     /// The virtual pad of `horizon-ctl pad`.
+     injected: PadState,
+     /// The virtual pad came from the on-screen touch controls, not a pad.
+@@ -206,9 +206,39 @@ mod hardware {
+     use super::{super::Game, Pads};
+-    use horizon_client::gamepad::{PadState, Pulse, Rumble};
++    use horizon_client::gamepad::{GlyphStyle, PadState, Pulse, Rumble};
+     use serde_json::{Value, json};
+ 
+     impl Pads {
+         pub(super) fn read(&mut self) -> PadState {
++            #[cfg(target_os = "ios")]
++            {
++                let attached = crate::entry::ios_pad_attached();
++                if attached != self.ios_pad_known {
++                    self.ios_pad_known = attached;
++                    if attached {
++                        let dualsense = crate::entry::ios_pad_dualsense();
++                        self.style = if dualsense {
++                            GlyphStyle::PlayStation
++                        } else {
++                            GlyphStyle::Auto
++                        };
++                        self.device = Some(horizon_client::controller_ui::Device {
++                            name: if dualsense { "DualSense" } else { "Gamepad" }.to_owned(),
++                            vendor: dualsense.then_some(0x054c),
++                            product: dualsense.then_some(0x0ce6),
++                        });
++                        self.connections.push(super::Connection::Connected(self.style));
++                    } else {
++                        self.connections.push(super::Connection::Disconnected {
++                            active: self.in_use,
++                        });
++                        self.style = GlyphStyle::Auto;
++                        self.device = None;
++                    }
++                }
++                if attached {
++                    return crate::entry::take_ios_pad();
++                }
++            }
+             PadState::default()
+         }
+         pub(in crate::game) fn release_hardware(&mut self) {}
+@@ -264,8 +264,52 @@ mod hardware {
+         pub(super) fn pad_output_off(&mut self) {}
+         pub(super) fn pad_output_frame(&mut self) {}
+         pub(in crate::game) fn pad_close_output(&mut self) {}
+-        pub(super) fn pad_vibrate(&mut self, _: Rumble, _: Pulse) {}
++        /// The iOS shell plays every shaped step on the controller's haptics
++        /// (`GCDeviceHaptics`): a DualSense gets the same envelope the desktop
++        /// build writes to its HD haptics, at full audio-haptic fidelity.
++        pub(super) fn pad_vibrate(&mut self, rumble: Rumble, _: Pulse) {
++            #[cfg(target_os = "ios")]
++            {
++                let kind = match rumble {
++                    Rumble::Hurt(_) => 1,
++                    Rumble::BlockBroken => 2,
++                    Rumble::Explosion { .. } => 3,
++                    Rumble::Totem => 4,
++                    Rumble::ItemStackSplit => 5,
++                    Rumble::RadialSlot => 6,
++                    Rumble::RadialPage | Rumble::RadialWrap => 7,
++                    Rumble::RadialNothing => 8,
++                };
++                let extra = match rumble {
++                    Rumble::Hurt(amount) => amount,
++                    Rumble::Explosion { distance, radius } => {
++                        let reach = f64::from(radius.max(1.0)) * 4.0;
++                        ((1.0 - distance / reach).max(0.0)) as f32
++                    }
++                    _ => 0.0,
++                };
++                for step in rumble.shape() {
++                    crate::entry::ios_haptic(kind, step.strong, step.weak, step.millis, extra);
++                }
++            }
++            #[cfg(not(target_os = "ios"))]
++            let _ = (rumble,);
++        }
+         pub(super) fn pad_devices_status(&self) -> Value {
++            #[cfg(target_os = "ios")]
++            if crate::entry::ios_pad_attached() {
++                let dualsense = crate::entry::ios_pad_dualsense();
++                return json!({
++                    "backend": true,
++                    "controllers": [{
++                        "name": if dualsense { "DualSense" } else { "Gamepad" },
++                        "vendor": dualsense.then_some(0x054c),
++                        "product": dualsense.then_some(0x0ce6),
++                        "active": self.pad.in_use
++                    }],
++                    "ios": true
++                });
++            }
+             json!({ "backend": false, "controllers": [] })
+         }
+     }
