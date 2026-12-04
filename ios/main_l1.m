@@ -37,6 +37,9 @@ extern void horizon_ios_hardware_mouse_button(int button, int pressed);
 extern void horizon_ios_hardware_mouse_scroll(double dx, double dy);
 extern void horizon_ios_text_commit(const char *text);
 extern void horizon_ios_set_text_input_hooks(void (*begin)(void), void (*end)(void));
+extern void horizon_ios_gamepad_feed(uint32_t buttons, float lx, float ly, float rx, float ry, float lt, float rt);
+extern void horizon_ios_gamepad_attached(int attached, int dualsense);
+extern void horizon_ios_set_haptic_hook(void (*hook)(int kind, float strong, float weak, uint32_t millis, float extra));
 
 // The game used to lock the iPadOS pointer while playing so a mouse dragged to
 // the screen edge could not open the dock. The lock also froze the pointer for
