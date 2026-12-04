@@ -126,6 +126,12 @@ apply_patch() {
 
 apply_patch ios-all
 
+# DualSense (GCController) input, its gyroscope and the haptic bridge: feeds
+# the pad code the shell polls each frame, and routes the game's vibration
+# steps to the controller's haptics. Applied on top of ios-all, so it has to
+# come after it.
+apply_patch ios-dualsense
+
 # The mod API's touch hook, which the TouchController .hmod builds against: a
 # hook declaration, its entry point and the call in the touch path. Applied on
 # top of the iOS patch, so it has to come second. The quick-play patch opens
