@@ -614,6 +614,10 @@ static NSString *NCLRModIdentifier(NSString *path) {
 // report unavailable for a moment right after launch, and iOS stops updates
 // in the background, so this controller keeps retrying while a game is
 // running instead of giving up for the whole session.
+// The gyro path below (NCLRGyro) reads this before the settings mirrors are
+// declared later in this file; the real definition there carries the default.
+static CGFloat NCLRGyroDeadzone;
+
 @interface NCLRGyro : NSObject
 @property (nonatomic, strong) CMMotionManager *motion;
 @property (nonatomic, strong) NSOperationQueue *queue;
@@ -782,6 +786,7 @@ static NSString *NCLRModIdentifier(NSString *path) {
 }
 @end
 
+static void NCLRRunOnMain(dispatch_block_t block) {
     if (NSThread.isMainThread) {
         block();
     } else {
@@ -2337,7 +2342,7 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     if (self.dualSense) {
         Class dualSenseClass = NSClassFromString(@"GCDualSenseGamepad");
         if (dualSenseClass && [controller.physicalInputProfile isKindOfClass:dualSenseClass]) {
-            touchpadPrimary = [(id)controller.physicalInputProfile touchpadButtonPrimary];
+            touchpadPrimary = ((GCDualSenseGamepad *)controller.physicalInputProfile).touchpadButtonPrimary;
         }
     }
     BOOL select = pad.buttonOptions.isPressed || (touchpadPrimary && touchpadPrimary.isPressed);
@@ -2375,7 +2380,7 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     if (!motion) return;
     if (!motion.sensorsActive) motion.sensorsActive = YES;
     if (!motion.hasRotationRate) return;
-    GCQuaternion rate = motion.rotationRate;
+    GCRotationRate rate = motion.rotationRate;
     NSTimeInterval now = CACurrentMediaTime();
     NSTimeInterval elapsed = self.motionSeeded ? now - self.previousSample : 0;
     if (elapsed <= 0 || elapsed > 0.1) {
@@ -2428,7 +2433,7 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
     if (self.engine) return self.engine;
     GCDeviceHaptics *haptics = self.controller.haptics;
     if (!haptics) return nil;
-    CHHapticEngine *engine = [haptics createEngineWithLocality:GCHapticLocalityDefault];
+    CHHapticEngine *engine = [haptics createEngineWithLocality:GCHapticsLocalityDefault];
     if (!engine) return nil;
     engine.playsHapticsOnly = YES;
     engine.autoShutdownEnabled = YES;
@@ -2490,33 +2495,33 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
             peak = fminf(1.0f, peak + extra * 0.05f);
             bodyPeak = fminf(1.0f, bodyPeak + extra * 0.06f);
         }
-        CHHapticEventParameter *tapIntensity = [CHHapticEventParameter
-            parameterWithParameterID:CHHapticEventParameterIDHapticIntensity
-            value:fminf(1.0f, peak * 0.85f)];
-        CHHapticEventParameter *tapSharpness = [CHHapticEventParameter
-            parameterWithParameterID:CHHapticEventParameterIDHapticSharpness
-            value:fminf(1.0f, sharpness + 0.2f)];
+        CHHapticEventParameter *tapIntensity = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticIntensity
+            value:fminf(1.0f, peak * 0.85f)]];
+        CHHapticEventParameter *tapSharpness = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticSharpness
+            value:fminf(1.0f, sharpness + 0.2f)]];
         CHHapticEvent *tap = [[CHHapticEvent alloc]
             initWithEventType:CHHapticEventTypeTransient
             parameters:@[tapIntensity, tapSharpness] relativeTime:0.0 duration:0.0];
-        CHHapticEventParameter *bodyIntensity = [CHHapticEventParameter
-            parameterWithParameterID:CHHapticEventParameterIDHapticIntensity
-            value:fminf(1.0f, bodyPeak)];
-        CHHapticEventParameter *bodySharpness = [CHHapticEventParameter
-            parameterWithParameterID:CHHapticEventParameterIDHapticSharpness
-            value:sharpness];
+        CHHapticEventParameter *bodyIntensity = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticIntensity
+            value:fminf(1.0f, bodyPeak)]];
+        CHHapticEventParameter *bodySharpness = [[CHHapticEventParameter alloc]
+            initWithParameterID:CHHapticEventParameterIDHapticSharpness
+            value:sharpness]];
         CHHapticEvent *body = [[CHHapticEvent alloc]
             initWithEventType:CHHapticEventTypeContinuous
             parameters:@[bodyIntensity, bodySharpness] relativeTime:0.0 duration:seconds];
-        CHHapticDynamicParameter *attack = [CHHapticDynamicParameter
-            parameterWithParameterID:CHHapticDynamicParameterIDHapticAttackTimeControl
-            value:0.02f + (1.0f - fine) * 0.05f relativeTime:0.0];
-        CHHapticDynamicParameter *fade = [CHHapticDynamicParameter
-            parameterWithParameterID:CHHapticDynamicParameterIDHapticDecayTimeControl
-            value:MAX(0.05, seconds * decay) relativeTime:seconds * hold];
-        CHHapticDynamicParameter *release = [CHHapticDynamicParameter
-            parameterWithParameterID:CHHapticDynamicParameterIDHapticReleaseTimeControl
-            value:0.05 relativeTime:MAX(0.0, seconds - 0.05)];
+        CHHapticDynamicParameter *attack = [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticAttackTimeControl
+            value:0.02f + (1.0f - fine) * 0.05f relativeTime:0.0]];
+        CHHapticDynamicParameter *fade = [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticDecayTimeControl
+            value:MAX(0.05, seconds * decay) relativeTime:seconds * hold]];
+        CHHapticDynamicParameter *release = [[CHHapticDynamicParameter alloc]
+            initWithParameterID:CHHapticDynamicParameterIDHapticReleaseTimeControl
+            value:0.05 relativeTime:MAX(0.0, seconds - 0.05)]];
         NSError *error = nil;
         CHHapticPattern *pattern = [[CHHapticPattern alloc]
             initWithEvents:@[tap, body] parameters:@[attack, fade, release] error:&error];
@@ -2539,8 +2544,6 @@ static CGFloat NCLRKeyWidthForPosition(NSDictionary *position, NSString *key) {
 static void NCLRHapticBridge(int kind, float strong, float weak, uint32_t millis, float extra) {
     [NCLRGamepad.shared playHapticKind:kind strong:strong weak:weak millis:millis extra:extra];
 }
-
-static void NCLRRunOnMain(dispatch_block_t block) {
 
 // Whether a gamepad is playing right now, for the hardware-input hint that
 // hides the on-screen touch controls.
